@@ -65,6 +65,87 @@ def recorded(tmp_path):
     return server,rec,sid,plan,platform
 
 
+class SwipePlatform(Platform):
+    def swipe(self,x1,y1,x2,y2,duration=None):
+        self.actions.append(("swipe",x1,y1,x2,y2,duration))
+        self.state=1-self.state
+        return True
+
+
+@pytest.fixture
+def recorded_swipe(tmp_path):
+    platform=SwipePlatform()
+    server=VisionMcpServer(tmp_path,platform_factory=lambda _:platform)
+    rec=Recorder(server.store)
+    sid=rec.start("explore","two pages","dev")["session_id"]
+    def op(tool,**args):
+        r=call(server,tool,session_id=sid,**args)
+        assert r["ok"],r
+        return r
+    a=op("snapshot",device="dev")
+    fid=a["frame"]["frame_id"]
+    op("assets_register",name="card",frame_id=fid,region=[80,60,100,80])
+    find=op("find",frame_id=fid,target="card",all=True,threshold=0.98)
+    swipe=op("swipe",device="dev",from_point=[90,70],to_point=[90,30],duration_ms=800)
+    wait=op("wait",device="dev",mode="changed",baseline_frame_id=fid,timeout=5)
+    z=op("snapshot",device="dev")
+    ann=rec.annotate(sid,z["event_id"],{"state":"page B","observation":"page B visible","verification":"PASS"})
+    rec.transition(sid,"stop")
+    plan={"name":"swipe test","goal":"drag card","states":[
+        {"id":"a","label":"page A","event_id":a["event_id"],"region":[2,2,35,30],"threshold":0.98},
+        {"id":"b","label":"page B","event_id":z["event_id"],"region":[2,2,35,30],"threshold":0.98}],
+        "steps":[{"from":"a","to":"b","pre_event_id":a["event_id"],"find_event_id":find["event_id"],
+                  "action_event_id":swipe["event_id"],"wait_event_id":wait["event_id"],
+                  "post_event_id":z["event_id"],"annotation_id":ann["annotation_id"]}],"excluded_actions":[]}
+    return server,rec,sid,plan,platform
+
+
+def test_compile_swipe_step(recorded_swipe):
+    server,rec,sid,plan,platform=recorded_swipe
+    b=WorkflowBuilder(server.store)
+    assert b.candidates(sid)["items"][0]["supported"] is True
+    item=b.build(sid,plan)
+    d=item["definition"]
+    assert d["validation"]["status"]=="offline_pass"
+    action=d["steps"][0]["action"]
+    assert action["kind"]=="swipe_unique_template"
+    assert action["delta"]==[0,-40] and action["duration_ms"]==800
+    assert "point" not in action and "from" not in action and "to" not in action
+    prov=d["steps"][0]["provenance"]
+    assert prov["action_operation"]=="swipe" and prov["recorded_from"]==[90,70] and prov["recorded_to"]==[90,30]
+    assert b.validate(item["workflow_id"])["status"]=="offline_pass"
+    assert platform.actions==[("swipe",90,70,90,30,800)]
+
+
+def test_swipe_outside_target_rejected(recorded_swipe,tmp_path):
+    server,rec,sid,plan,platform=recorded_swipe
+    # Rebuild the same path but drag from outside the found card bbox.
+    platform2=SwipePlatform()
+    server2=VisionMcpServer(tmp_path/"second",platform_factory=lambda _:platform2)
+    rec2=Recorder(server2.store)
+    sid2=rec2.start("explore","two pages","dev")["session_id"]
+    def op(tool,**args):
+        r=call(server2,tool,session_id=sid2,**args)
+        assert r["ok"],r
+        return r
+    a=op("snapshot",device="dev")
+    fid=a["frame"]["frame_id"]
+    op("assets_register",name="card",frame_id=fid,region=[80,60,100,80])
+    find=op("find",frame_id=fid,target="card",all=True,threshold=0.98)
+    swipe=op("swipe",device="dev",from_point=[10,10],to_point=[10,50],duration_ms=800)
+    wait=op("wait",device="dev",mode="changed",baseline_frame_id=fid,timeout=5)
+    z=op("snapshot",device="dev")
+    ann=rec2.annotate(sid2,z["event_id"],{"state":"page B","observation":"page B visible","verification":"PASS"})
+    rec2.transition(sid2,"stop")
+    plan2=copy.deepcopy(plan)
+    plan2["states"][0]["event_id"]=a["event_id"]; plan2["states"][1]["event_id"]=z["event_id"]
+    plan2["steps"][0].update(pre_event_id=a["event_id"],find_event_id=find["event_id"],
+                             action_event_id=swipe["event_id"],wait_event_id=wait["event_id"],
+                             post_event_id=z["event_id"],annotation_id=ann["annotation_id"])
+    with pytest.raises(WorkflowError,match="outside the found target"):
+        WorkflowBuilder(server2.store).build(sid2,plan2)
+
+
 def test_compile_and_verify_offline(recorded):
     server,rec,sid,plan,platform=recorded
     b=WorkflowBuilder(server.store)

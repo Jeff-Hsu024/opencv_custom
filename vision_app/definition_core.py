@@ -166,18 +166,27 @@ def verify_proof(runtime,resolved,context,run):
                 target["frame_id"]==s["pre_frame_id"] and target["ref_id"] not in refs and target["ref_id"] not in historical_refs and
                 target["template_sha256"]==step["action"]["template"]["sha256"],"Proof target mismatch")
         ref=runtime.refs.get(target["ref_id"])
+        is_swipe=step["action"]["kind"]=="swipe_unique_template"
         require(ref.frame_id==s["pre_frame_id"] and ref.device_id==run["device"] and
                 list(ref.device_bbox)==target["device_bbox"] and
                 receipt["source"]["ref_id"]==ref.ref_id and receipt["source"]["frame_id"]==ref.frame_id and
-                receipt["status"]=="executed" and receipt["verified"] is False and receipt["device_id"]==run["device"] and
-                [receipt["target"]["x"],receipt["target"]["y"]]==list(ref.device_center),"Proof receipt mismatch")
+                receipt["status"]=="executed" and receipt["verified"] is False and receipt["device_id"]==run["device"]
+                and (is_swipe or [receipt["target"]["x"],receipt["target"]["y"]]==list(ref.device_center)),
+                "Proof receipt mismatch")
         before=runtime.store.get_frame(s["pre_frame_id"])
         # Match geometry and center must be derived from the verified pixels,
         # not from a pair of mutually consistent but substituted ref/receipt fields.
         expected_center=before.transform.map_point(*(int(round(v)) for v in m[0].center))
+        if is_swipe:
+            center=list(ref.device_center)
+            require(receipt.get("action")=="swipe" and receipt.get("from")==center
+                    and receipt.get("to")==[center[0]+step["action"]["delta"][0],center[1]+step["action"]["delta"][1]]
+                    and receipt.get("duration_ms")==step["action"]["duration_ms"]
+                    and receipt["source"].get("device_bbox")==target["device_bbox"],
+                    "Proof swipe receipt mismatch")
         require(list(ref.bbox)==list(m[0].bbox) and list(ref.device_center)==list(expected_center)
                 and ref.source_width==before.source_width and ref.source_height==before.source_height
-                and ref.rotation==before.rotation and receipt.get("action")=="click"
+                and ref.rotation==before.rotation and receipt.get("action")==("swipe" if is_swipe else "click")
                 and receipt["source"].get("mode")=="ref","Proof reference geometry mismatch")
         after=runtime.store.get_frame(s["post_frame_id"])
         require(before.timestamp<=ref.created_at<=receipt["executed_at"]<=after.timestamp

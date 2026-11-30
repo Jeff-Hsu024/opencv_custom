@@ -311,7 +311,7 @@ class WorkflowRuntime:
             with guard():
                 self._profile(device,profile,portable=portable)
             age=step["action"]["max_ref_age_seconds"]
-            check(0<=time.time()-f.timestamp<=age,"FRAME_STALE","Live pre-frame expired before click")
+            check(0<=time.time()-f.timestamp<=age,"FRAME_STALE","Live pre-frame expired before action")
             persist(run)
             self.epochs.record(request_owner,run_id,run if portable else initial)
             def pending(receipt,epoch):
@@ -321,8 +321,16 @@ class WorkflowRuntime:
                 return {**receipt,"step_id":step["id"]} if not portable else receipt
             intent=ActionIntent(request_owner,run_id,step["id"],pending)
             try:
-                receipt=self.actions.click(device,ref_id=ref.ref_id,max_age_seconds=age,
-                                           device_owner=owner,intent=intent)
+                if step["action"]["kind"]=="swipe_unique_template":
+                    receipt=self.actions.swipe(device,ref_id=ref.ref_id,delta=tuple(step["action"]["delta"]),
+                                               duration_ms=step["action"]["duration_ms"],
+                                               max_age_seconds=age,device_owner=owner,intent=intent)
+                elif step["action"]["kind"]=="click_unique_template":
+                    receipt=self.actions.click(device,ref_id=ref.ref_id,max_age_seconds=age,
+                                               device_owner=owner,intent=intent)
+                else:
+                    raise RuntimeFault("UNSUPPORTED_ACTION","Compiled action kind is not executable",
+                                       {"kind":step["action"].get("kind"),"step_id":step["id"]})
             finally:
                 claim=self.epochs.inspect(run_id)
                 if portable and claim.get("action_outcome")=="unknown":

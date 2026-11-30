@@ -43,7 +43,7 @@ Automatic recovery is limited to first-step precondition failure before any prim
 
 ## Compile, qualify, publish
 
-Stop the session, review every action and select explicit connected transitions. For build/inspect request response_mode=summary; full remains available for legacy/audit. The transition receipt exposes the exact primitive event IDs. [Builder plan](references/builder.md) defines exact required fields. Offline PASS is not live success. Qualify exact Android device/profile, perform controlled live run, then explicitly register and activate reviewed version. No auto promotion. Compiled v1 accepts reference-based clicks only; interactive swipe/type/key/desktop are available where capability permits but cannot be compiled.
+Stop the session, review every action and select explicit connected transitions. For build/inspect request response_mode=summary; full remains available for legacy/audit. The transition receipt exposes the exact primitive event IDs. [Builder plan](references/builder.md) defines exact required fields. Offline PASS is not live success. Qualify exact Android device/profile, perform controlled live run, then explicitly register and activate reviewed version. No auto promotion. Compiled v1 accepts reference-based clicks and reference-anchored swipes; interactive type/key/desktop are available where capability permits but cannot be compiled. A swipe step is recorded with session primitives (snapshot/find/swipe/wait/snapshot, not vision_transition): the recorded drag must start inside the uniquely found target, and the compiled action replays the recorded displacement and duration from the live target center.
 
 ## Failure and handoff
 

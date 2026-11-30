@@ -194,15 +194,44 @@ class ActionService:
         self,
         device_id: str,
         *,
-        start: Tuple[int, int],
-        end: Tuple[int, int],
+        start: Optional[Tuple[int, int]] = None,
+        end: Optional[Tuple[int, int]] = None,
         duration_ms: int = 500,
         frame_id: Optional[str] = None,
         device_owner: Optional[Owner] = None,
+        ref_id: Optional[str] = None,
+        delta: Optional[Tuple[int, int]] = None,
+        max_age_seconds: Optional[float] = None,
+        session_id: Optional[str] = None,
+        intent: Optional[ActionIntent] = None,
     ) -> Dict[str, Any]:
-        """Swipe from start to end coordinates on the target device."""
+        """Swipe from start to end coordinates on the target device.
+
+        With ``ref_id`` the swipe is reference-anchored: the start point is the
+        reference's device center and the end point is that center plus
+        ``delta``. This is the guarded form used by compiled workflows and
+        mirrors the reference click contract (scope guard, staleness, intent).
+        """
         if duration_ms <= 0:
             raise UsageError(f"duration must be positive, got {duration_ms}")
+
+        if ref_id is not None:
+            if start is not None or end is not None or frame_id is not None:
+                raise UsageError("Reference swipe takes ref_id and delta, not start/end/frame")
+            if delta is None:
+                raise UsageError("Reference swipe requires a delta")
+            if max_age_seconds is not None and max_age_seconds <= 0:
+                raise UsageError(f"max_age_seconds must be positive, got {max_age_seconds}")
+            if intent is not None and max_age_seconds is None:
+                raise UsageError("Guarded swipe requires a reference and max age")
+            with self.epochs.device_owner(device_id, legacy=intent is None, owner=device_owner) as owner:
+                if owner is None:
+                    raise OperationError("DEVICE_BUSY", f"Device {device_id} is busy", retryable=True)
+                return self._swipe_ref(owner, device_id, ref_id, delta, duration_ms,
+                                       max_age_seconds, session_id, intent)
+
+        if start is None or end is None:
+            raise UsageError("Must specify either start/end or ref_id with delta")
 
         if frame_id is not None:
             frame = self.store.get_frame(frame_id)
@@ -235,6 +264,59 @@ class ActionService:
             "from": [dx1, dy1],
             "to": [dx2, dy2],
             "duration_ms": int(duration_ms),
+            "executed_at": time.time(),
+        }
+
+    def _swipe_ref(self, owner, device_id, ref_id, delta, duration_ms, max_age_seconds, session_id, intent):
+        now = time.time()
+        ref = self.ref_registry.validate(
+            ref_id,
+            device_id=device_id,
+            frame_store=self.store,
+        )
+        try:
+            self.epochs.guard_ref(owner, ref.ref_id, device_id, session_id=session_id, legacy=intent is None)
+        except ClaimError as exc:
+            raise OperationError(exc.code, str(exc)) from exc
+        if max_age_seconds is not None and (now - ref.created_at) > max_age_seconds:
+            raise StaleRefError(
+                f"Reference {ref_id} is stale (age {now - ref.created_at:.2f}s > {max_age_seconds}s)"
+            )
+        dx1, dy1 = ref.device_center
+        _validate_local_point(dx1, dy1, ref.source_width, ref.source_height, label="mapped from")
+        if len(delta) != 2 or any(type(v) is not int for v in delta):
+            raise UsageError("delta must be a pair of integers")
+        dx2, dy2 = dx1 + delta[0], dy1 + delta[1]
+        _validate_local_point(dx2, dy2, ref.source_width, ref.source_height, label="mapped to")
+        source_meta: Dict[str, Any] = {
+            "mode": "ref",
+            "ref_id": ref.ref_id,
+            "frame_id": ref.frame_id,
+            "target": ref.target,
+            "device_bbox": list(ref.device_bbox),
+        }
+
+        pin = (self.store.pin_frames([source_meta["frame_id"]], device_id=device_id)
+               if intent is not None else nullcontext())
+        with pin:
+            platform = self._get_platform(device_id)
+            if intent is None:
+                self.epochs.advance_raw(owner, device_id)
+            else:
+                self.epochs.begin_intent(owner, intent.request_owner, intent.request_id,
+                                         intent.step_id, intent.pending_receipt)
+            _execute_platform_call("swipe", device_id,
+                                   lambda: bool(platform.swipe(dx1, dy1, dx2, dy2, duration=duration_ms)))
+
+        return {
+            "action": "swipe",
+            "device_id": device_id,
+            "status": "executed",
+            "verified": False,
+            "from": [dx1, dy1],
+            "to": [dx2, dy2],
+            "duration_ms": int(duration_ms),
+            "source": source_meta,
             "executed_at": time.time(),
         }
 

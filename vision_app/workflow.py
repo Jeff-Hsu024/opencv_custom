@@ -95,7 +95,9 @@ class WorkflowBuilder:
         for row in rows[:limit]:
             e = _decode(row)
             b = body(e)
-            supported = e["operation"] == "click" and b.get("source", {}).get("mode") == "ref"
+            supported = (e["operation"] == "click" and b.get("source", {}).get("mode") == "ref") or (
+                e["operation"] == "swipe" and isinstance(b.get("from"), list) and len(b.get("from")) == 2
+                and isinstance(b.get("to"), list) and len(b.get("to")) == 2)
             items.append({"event_id":e["event_id"], "sequence":e["sequence"], "operation":e["operation"],
                           "status":e["status"], "supported":supported, "target":b.get("source",{}).get("target"),
                           "frame_id":b.get("source",{}).get("frame_id"),
@@ -201,22 +203,26 @@ class WorkflowBuilder:
             require(a in states and z in states and a!=z,"Unknown or identical step states")
             pre=event(s["pre_event_id"],"snapshot")
             find=event(s["find_event_id"],"find")
-            click=event(s["action_event_id"],"click")
+            require(isinstance(s["action_event_id"],str) and s["action_event_id"] in events
+                    and events[s["action_event_id"]]["operation"] in ("click","swipe"),
+                    "Step action must be a recorded click or swipe")
+            act=event(s["action_event_id"],events[s["action_event_id"]]["operation"])
+            is_swipe=act["operation"]=="swipe"
             wait=event(s["wait_event_id"],"wait")
             post=event(s["post_event_id"],"snapshot")
-            chain=[pre,find,click,wait,post]
+            chain=[pre,find,act,wait,post]
             seq=[e["sequence"] for e in chain]
             require(seq==sorted(set(seq)),"Step evidence out of order")
             require(previous is None or (previous["to"]==a and previous["post_sequence"]<=seq[0]),
                     "Disconnected or overlapping workflow steps")
-            require(click["event_id"] not in selected and click["event_id"] not in excluded,"Action reused or excluded")
-            selected.add(click["event_id"])
-            require(not any(seq[0]<=e["sequence"]<=seq[-1] and e["event_id"]!=click["event_id"]
+            require(act["event_id"] not in selected and act["event_id"] not in excluded,"Action reused or excluded")
+            selected.add(act["event_id"])
+            require(not any(seq[0]<=e["sequence"]<=seq[-1] and e["event_id"]!=act["event_id"]
                             for e in action_events.values()),"Unaccounted action inside transition")
             pre_id,pre_img=frame(pre)
             post_id,_=frame(post)
             require(pre_id!=post_id,"Postcondition must use a distinct actual snapshot")
-            f,c,w=map(body,(find,click,wait))
+            f,c,w=map(body,(find,act,wait))
             source=c.get("source",{})
             matches=f.get("matches",[])
             require(find["inputs"].get("frame_id",find["inputs"].get("frame"))==pre_id
@@ -226,20 +232,57 @@ class WorkflowBuilder:
                     "Find must establish unique reference on actual pre-frame")
             match=matches[0]
             rid=match.get("ref_id")
-            require(isinstance(rid,str) and click["inputs"].get("ref")==rid
-                    and source.get("mode")=="ref" and source.get("ref_id")==rid and source.get("frame_id")==pre_id
-                    and source.get("target")==f.get("target") and c.get("status")=="executed"
-                    and c.get("verified") is False and rid in find["evidence"]["references"]
-                    and rid in click["evidence"]["references"],"Click is not linked to unique scoped find")
-            ref=RefRegistry(self.store.store_dir).validate(rid,device_id=device,frame_store=self.store)
-            require(ref.to_dict()==match and ref.frame_id==pre_id and ref.target==f["target"] and list(ref.bbox)==match.get("bbox")
-                    and list(ref.device_bbox)==source.get("device_bbox")
-                    and [c.get("target",{}).get("x"),c.get("target",{}).get("y")]==list(ref.device_center),
-                    "Scoped reference/receipt mismatch")
+            ref=RefRegistry(self.store.store_dir).validate(rid,device_id=device,frame_store=self.store) \
+                if isinstance(rid,str) else None
+            require(ref is not None and ref.to_dict()==match and ref.frame_id==pre_id and ref.target==f["target"]
+                    and list(ref.bbox)==match.get("bbox"),"Scoped reference mismatch")
+            swipe_spec=None
+            if not is_swipe:
+                require(isinstance(rid,str) and act["inputs"].get("ref")==rid
+                        and source.get("mode")=="ref" and source.get("ref_id")==rid and source.get("frame_id")==pre_id
+                        and source.get("target")==f.get("target") and c.get("status")=="executed"
+                        and c.get("verified") is False and rid in find["evidence"]["references"]
+                        and rid in act["evidence"]["references"],"Click is not linked to unique scoped find")
+                require(list(ref.device_bbox)==source.get("device_bbox")
+                        and [c.get("target",{}).get("x"),c.get("target",{}).get("y")]==list(ref.device_center),
+                        "Scoped reference/receipt mismatch")
+                max_age=act["inputs"].get("max_age_seconds",act["inputs"].get("max_age"))
+                max_age=number(max_age,0.001,60,"reference max age")
+            else:
+                # A recorded swipe carries no reference of its own; it is bound to the
+                # scoped find geometrically: the drag must start inside the uniquely
+                # found target's device bbox on the actual pre-frame. The compiled
+                # action replays the recorded displacement from the live target center.
+                def _point(value):
+                    if isinstance(value,str):
+                        parts=value.split(",")
+                        if len(parts)==2:
+                            try: value=[int(p) for p in parts]
+                            except ValueError: return None
+                    return value if isinstance(value,list) and len(value)==2 and all(type(v) is int for v in value) else None
+                from_pt=_point(c.get("from")); to_pt=_point(c.get("to"))
+                require(c.get("action")=="swipe" and c.get("status")=="executed" and c.get("verified") is False
+                        and from_pt is not None and to_pt is not None
+                        and _point(act["inputs"].get("from_point"))==from_pt
+                        and _point(act["inputs"].get("to_point"))==to_pt,
+                        "Swipe is not linked to unique scoped find")
+                bx1,by1,bx2,by2=ref.device_bbox
+                require(bx1<=from_pt[0]<=bx2 and by1<=from_pt[1]<=by2,
+                        "Swipe start is outside the found target")
+                delta=[to_pt[0]-from_pt[0],to_pt[1]-from_pt[1]]
+                require(delta!=[0,0],"Swipe has zero displacement")
+                duration=c.get("duration_ms")
+                require(type(duration) is int and 1<=duration<=60000
+                        and act["inputs"].get("duration_ms",duration)==duration,"Invalid swipe duration")
+                center=list(ref.device_center)
+                end=[center[0]+delta[0],center[1]+delta[1]]
+                gw,gh=geometry[0],geometry[1]
+                require(0<=end[0]<gw and 0<=end[1]<gh,"Swipe end leaves the recorded geometry")
+                max_age=15.0
+                swipe_spec={"delta":delta,"duration_ms":duration,
+                            "recorded_from":from_pt,"recorded_to":to_pt}
             ref_hashes[rid]=digest(canonical(ref.to_dict()))
-            max_age=click["inputs"].get("max_age_seconds",click["inputs"].get("max_age"))
-            max_age=number(max_age,0.001,60,"reference max age")
-            require(0<=c["executed_at"]-ref.created_at<=max_age,"Historical click reference expired")
+            require(0<=c["executed_at"]-ref.created_at<=max_age,"Historical action reference expired")
             require(0<=c["executed_at"]-self.store.get_frame(pre_id).timestamp<=max_age,"Historical pre-frame too old")
             threshold=number(find["inputs"].get("threshold",0.8),0.8,1,"target threshold")
             mode=find["inputs"].get("color_mode","gray")
@@ -271,7 +314,7 @@ class WorkflowBuilder:
                     and wait_frame.height==wait_frame.source_height and wait_frame.rotation==geometry[2],
                     "Wait evidence not protected full frame")
             require(c["executed_at"]<=wait_frame.timestamp<=self.store.get_frame(post_id).timestamp,
-                    "Wait/post frame timestamps do not follow click")
+                    "Wait/post frame timestamps do not follow action")
             wait_data=self.store.resolve_image_path(wait_frame.image_path).read_bytes()
             wait_image=decode(wait_data)
             require(wait_image.shape[:2]==pre_img.shape[:2],"Wait evidence geometry mismatch")
@@ -290,13 +333,21 @@ class WorkflowBuilder:
                             and x["annotation"].get("verification") in ("FAIL","UNKNOWN") for x in anns.values()),
                     "Later annotation disputes semantic verification")
             provenance={"pre_event_id":pre["event_id"],"find_event_id":find["event_id"],
-                        "action_event_id":click["event_id"],"wait_event_id":wait["event_id"],
+                        "action_event_id":act["event_id"],"wait_event_id":wait["event_id"],
                         "post_event_id":post["event_id"],"annotation_id":ann["annotation_id"],
                         "source_frames":[pre_id,wait_id,post_id],"source_ref_id":rid,
                         "historical_match_bbox":list(ref.bbox),"source_asset_name":f["target"]}
+            if is_swipe:
+                provenance.update({"action_operation":"swipe","recorded_from":swipe_spec["recorded_from"],
+                                   "recorded_to":swipe_spec["recorded_to"]})
+                action_spec={"kind":"swipe_unique_template","template":template(data),
+                             "threshold":threshold,"color_mode":mode,"max_ref_age_seconds":max_age,
+                             "delta":swipe_spec["delta"],"duration_ms":swipe_spec["duration_ms"]}
+            else:
+                action_spec={"kind":"click_unique_template","template":template(data),
+                             "threshold":threshold,"color_mode":mode,"max_ref_age_seconds":max_age}
             steps.append({"id":f"step_{idx}","from":a,"to":z,
-                          "action":{"kind":"click_unique_template","template":template(data),
-                                    "threshold":threshold,"color_mode":mode,"max_ref_age_seconds":max_age},
+                          "action":action_spec,
                           "postcondition":{"kind":"state_guard","state_id":z,"timeout_seconds":timeout},
                           "on_failure":"stop_and_return_to_agent","max_attempts":1,"provenance":provenance})
             target_checks.append({"step_id":f"step_{idx}","score":round(observed[0].score,7),"match_count":1})

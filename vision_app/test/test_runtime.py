@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from test_workflow import recorded
+from test_workflow import recorded, recorded_swipe
 from vision_app.mcp_server import VisionMcpServer
 from vision_app.recovery import RecoveryService
 from vision_app.runtime import WorkflowRuntime, RuntimeFault
@@ -31,6 +31,39 @@ def prepared(recorded):
                             probe=lambda device,package:dict(PROFILE),clock=lambda:clock[0],sleep=sleep)
     binding=runtime.qualify(wid,"dev",PROFILE)
     return runtime,binding,server,platform,rec,sid,wid
+
+
+@pytest.fixture
+def prepared_swipe(recorded_swipe):
+    server,rec,sid,plan,platform=recorded_swipe
+    wid=WorkflowBuilder(server.store).build(sid,plan)["workflow_id"]
+    platform.state=0
+    clock=[0.]
+    def sleep(dt): clock[0]+=dt
+    runtime=WorkflowRuntime(server.store,observation=server.obs,actions=server.actions,
+                            probe=lambda device,package:dict(PROFILE),clock=lambda:clock[0],sleep=sleep)
+    binding=runtime.qualify(wid,"dev",PROFILE)
+    return runtime,binding,server,platform,wid
+
+
+def test_live_mock_one_swipe_and_proof(prepared_swipe):
+    rt,b,server,p,wid=prepared_swipe
+    before=len(p.actions)
+    result=rt.run(b["binding_id"],RID)
+    assert result["status"]=="completed" and result["completed_steps"]==1,result
+    assert len(p.actions)==before+1
+    assert p.actions[-1]==("swipe",90,70,90,30,800)
+    s=result["steps"][0]
+    assert s["status"]=="verified"
+    receipt=s["action_receipt"]
+    assert receipt["action"]=="swipe" and receipt["from"]==[90,70] and receipt["to"]==[90,30]
+    assert receipt["duration_ms"]==800 and receipt["source"]["mode"]=="ref"
+    replay=rt.run(b["binding_id"],RID)
+    assert replay["duplicate_request"] and replay["status"]=="completed"
+    assert len(p.actions)==before+1
+    from vision_app.definition_core import legacy_proof
+    proof,run,d=legacy_proof(rt,wid,RID)
+    assert proof["run_id"]==RID
 
 
 def test_live_mock_one_click_and_idempotency(prepared):
