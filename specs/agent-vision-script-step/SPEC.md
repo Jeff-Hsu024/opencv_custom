@@ -1,7 +1,10 @@
 # Agent Vision — Script Step（workflow 任意節點注入 custom script）
 
-狀態：IMPLEMENTED（2026-12-01，VM 全套 472 passed／8 既有環境失敗與基線一致；
-實機 smoke 與 release cutover 待續）
+狀態：IMPLEMENTED + LIVE SMOKE PASSED（2026-12-01；commits c74aa7a、a60ad80。
+VM 全套 472 passed／8 既有環境失敗與基線一致。NB 實機 smoke：Settings 捲動
+workflow（script-only step）以真子行程＋SDK raw swipe 執行，build offline_pass
+wf_9263b242… → qualify preflight_pass → run completed → legacy_proof OK。
+release v0.3.2 cutover 待續）
 實作修正兩點：①script step 的 PASS annotation 必須落在 destination state 的
 定義 snapshot event 上，且 script step 兩端 state 的定義幀納入 path 幀集合供
 guard cross-check（否則 script-only workflow 過不了 state-marker 檢查）。
