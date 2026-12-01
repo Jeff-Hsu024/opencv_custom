@@ -110,7 +110,8 @@ def resolve_legacy(runtime,wid,device,profile):
     require(d["geometry"]["rotation"] is None or d["geometry"]["rotation"]==profile["rotation"],"Source rotation differs")
     templates={}
     directory=Path(item["bundle_path"])
-    for spec in [s["guard"]["template"] for s in d["states"]]+[s["action"]["template"] for s in d["steps"]]:
+    for spec in [s["guard"]["template"] for s in d["states"]]+[s["action"]["template"] for s in d["steps"]
+                                                                 if "template" in s["action"]]:
         sha=spec["sha256"]
         require(spec["path"]==f"templates/{sha}.png","Invalid template path")
         data=(directory/spec["path"]).read_bytes()
@@ -151,7 +152,7 @@ def verify_proof(runtime,resolved,context,run):
     used_frames=set()
     previous=None
     refs=set()
-    historical_refs={step["provenance"]["source_ref_id"] for step in d["steps"]}
+    historical_refs={step["provenance"].get("source_ref_id") for step in d["steps"]}-{None}
     for s,step in zip(run["steps"],d["steps"]):
         require(s["step_id"]==step["id"] and s["status"]=="verified"
                 and s["from"]==step["from"] and s["to"]==step["to"],"Invalid verified step")
@@ -160,6 +161,25 @@ def verify_proof(runtime,resolved,context,run):
         for image,expected in ((pre,step["from"]),(post,step["to"])):
             state=runtime._classify(image,d,t)
             require(not state["ambiguous"] and state["state"]==expected,"Proof state guard mismatch")
+        if step["action"]["kind"]=="script":
+            # Script steps carry no template target or scoped reference; the
+            # verifiable evidence is the state guards above plus a receipt
+            # bound to the exact script digest inside the step chronology.
+            require(not strict,"Script steps are not eligible for portable proof in v1")
+            require(s["target"] is None,"Script step must not carry a target")
+            receipt=s["action_receipt"]
+            require(receipt.get("action")=="script" and receipt.get("status")=="executed"
+                    and receipt.get("verified") is False and receipt.get("device_id")==run["device"]
+                    and receipt.get("source",{}).get("mode")=="script"
+                    and receipt["source"].get("script_sha256")==step["action"]["script_sha256"]
+                    and receipt["source"].get("name")==step["action"]["name"],
+                    "Proof script receipt mismatch")
+            before=runtime.store.get_frame(s["pre_frame_id"])
+            after=runtime.store.get_frame(s["post_frame_id"])
+            require(before.timestamp<=receipt["executed_at"]<=after.timestamp,
+                    "Proof script chronology mismatch")
+            hashes[s["pre_frame_id"]]=ph;hashes[s["post_frame_id"]]=qh
+            continue
         m=runtime._matches(pre,step["action"],t)
         target=s["target"];receipt=s["action_receipt"]
         require(len(m)==1 and list(m[0].bbox)==target["device_bbox"] and

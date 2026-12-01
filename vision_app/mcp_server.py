@@ -46,6 +46,7 @@ from vision_app.store import (
 from vision_app.waits import WaitService, WaitFailure
 from vision_app.recorder import Recorder, RecorderError, OPERATIONS, record_tool_definitions
 from vision_app.workflow import WorkflowBuilder, WorkflowError, workflow_tool_definitions
+from vision_app.scripts import put_script, script_tool_definitions
 from vision_app.runtime import WorkflowRuntime, RuntimeFault, runtime_tool_definitions
 from vision_app.recovery import RecoveryService, recovery_tool_definitions
 from vision_app.lifecycle import LifecycleService, lifecycle_tool_definitions
@@ -301,7 +302,7 @@ def _tool_definitions() -> List[Dict[str, Any]]:
     for tool in definitions:
         if tool['name'].removeprefix('vision_') in OPERATIONS:
             tool['inputSchema']['properties']['session_id'] = {'type':'string', 'description':'Explicit active recording session'}
-    definitions = definitions + record_tool_definitions() + workflow_tool_definitions() + runtime_tool_definitions() + recovery_tool_definitions() + lifecycle_tool_definitions() + orchestrator_tool_definitions() + transition_tool_definitions()
+    definitions = definitions + record_tool_definitions() + workflow_tool_definitions() + runtime_tool_definitions() + recovery_tool_definitions() + lifecycle_tool_definitions() + orchestrator_tool_definitions() + transition_tool_definitions() + script_tool_definitions()
     for tool in definitions:
         schema_for(tool)
         props=tool["inputSchema"]["properties"]
@@ -473,6 +474,8 @@ class VisionMcpServer:
                 action = name.removeprefix('vision_runtime_')
                 result = query("runtime",action,WorkflowRuntime(self.store, observation=self.obs, actions=self.actions))
                 return self._text_tool_result({'ok':True,'result':result})
+            if name == 'vision_script_put':
+                return self._text_tool_result({'ok':True,'result':put_script(self.store,args['source'].encode('utf-8'))})
             if name.startswith('vision_workflow_'):
                 action = name.removeprefix('vision_workflow_')
                 return self._text_tool_result({'ok':True,'result':query("workflow",action,WorkflowBuilder(self.store))})

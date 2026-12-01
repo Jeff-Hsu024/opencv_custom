@@ -160,6 +160,10 @@ def _build_parser() -> _CliParser:
     workflow.add_argument('--response-mode',choices=MODES,default='full')
     workflow.add_argument('--detail-id')
     workflow.add_argument('--json', action='store_true')
+    script = sub.add_parser('script', help='Content-addressed script assets for workflow script steps')
+    script.add_argument('script_action', choices=['put'])
+    script.add_argument('--file', help='UTF-8 Python script file')
+    script.add_argument('--json', action='store_true')
     record = sub.add_parser('record', help='Persistent exploration recorder')
     record.add_argument('record_action', choices=['start','status','pause','resume','stop','list','inspect','summary','events','event','annotate','checkpoint','annotations','history','asset-evidence','resume-context','latest-checkpoint'])
     record.add_argument('--session', dest='record_session')
@@ -630,6 +634,12 @@ def run_cli(argv=None, *, service=None):
             result = WorkflowRuntime(store, observation=service).query(args.runtime_action.replace("-","_"), **params)
             _emit_json({'ok':True,'result':project(args.command,action,result,mode,detail_id)})
             return 3 if args.runtime_action=='run' and result['status']!='completed' else 0
+        if args.command == 'script':
+            from vision_app.scripts import put_script
+            if not args.file: raise WorkflowError('Script put needs --file')
+            result = put_script(store, Path(args.file).read_bytes())
+            _emit_json({'ok':True,'result':result})
+            return 0
         if args.command == 'workflow':
             params = {}
             if args.workflow_session: params['session_id'] = args.workflow_session

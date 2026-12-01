@@ -166,7 +166,8 @@ class PortableService:
                         state=self.rt._classify(image,d,templates)
                         if state["ambiguous"] or state["state"]!=d["initial_state"]:
                             reject("INITIAL_STATE_MISMATCH","Initial state not uniquely recognized")
-                        self.rt._target(image,d["steps"][0],templates)
+                        if d["steps"][0]["action"]["kind"]!="script":
+                            self.rt._target(image,d["steps"][0],templates)
                         with metadata_transaction(self.store):
                             recheck()
                         receipt["status"]="pass"

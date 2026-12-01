@@ -14,6 +14,7 @@ from vision_app.coordinator import Claim, ClaimError
 from vision_app.epochs import ActionIntent, DeviceEpochs
 from vision_app.metadata import metadata_transaction
 from vision_app.observation import ObservationService
+from vision_app.scripts import SubprocessScriptRunner
 from vision_app.store import FrameStore, _atomic_write_json, protect_new_frames
 from vision_app.workflow import WorkflowBuilder, canonical, digest, decode, require, fields
 
@@ -74,11 +75,13 @@ def adb_profile(device, package):
 
 
 class WorkflowRuntime:
-    def __init__(self,store:FrameStore,*,observation=None,actions=None,probe=None,clock=None,sleep=None):
+    def __init__(self,store:FrameStore,*,observation=None,actions=None,probe=None,clock=None,sleep=None,
+                 script_runner=None):
         self.store=store
         self.builder=WorkflowBuilder(store)
         self.obs=observation or ObservationService(store)
         self.actions=actions or ActionService(store,platform_factory=self.obs._platform_factory)
+        self.script_runner=script_runner or SubprocessScriptRunner()
         self.refs=RefRegistry(store.store_dir)
         self.epochs=DeviceEpochs(store)
         self.probe=probe or adb_profile
@@ -175,19 +178,21 @@ class WorkflowRuntime:
         state=self._classify(img,d,templates)
         check(state["state"]==d["initial_state"] and not state["ambiguous"],"INITIAL_STATE_MISMATCH",
               "Current screen is not uniquely the workflow initial state",{"frame_id":f.frame_id,**state})
-        m=self._target(img,d["steps"][0],templates)
+        first=d["steps"][0]
+        m=self._target(img,first,templates) if first["action"]["kind"]!="script" else None
+        first_score=m.score if m is not None else None
         body={"workflow_id":workflow_id,"device":device,"profile":profile}
         bid="bind_"+digest(canonical(body))
         path=self._path("bindings",bid)
         if not path.exists():
             with metadata_transaction(self.store):
                 _atomic_write_json(path,{"binding_id":bid,**body,"qualified_at":time.time(),
-                                         "frame_id":f.frame_id,"state":state,"first_target_score":m.score})
+                                         "frame_id":f.frame_id,"state":state,"first_target_score":first_score})
         else:
             saved=self._load("bindings",bid)
             require(all(saved.get(k)==v for k,v in {"binding_id":bid,**body}.items()),"Binding changed")
         return {"binding_id":bid,**body,"status":"preflight_pass","frame_id":f.frame_id,
-                "state":state,"first_target_score":m.score,"live_runtime_qualified":False}
+                "state":state,"first_target_score":first_score,"live_runtime_qualified":False}
 
     def _binding(self,bid):
         binding=self._load("bindings",bid)
@@ -265,6 +270,35 @@ class WorkflowRuntime:
         self.epochs.record(request_owner,run_id,{"action_outcome":run["action_outcome"]},terminal=True)
         return self._summary(run)
 
+    def _execute_script(self,step,device,run_id,pre_frame_id):
+        """Run one script step's bounded subprocess and build its receipt.
+
+        The destination state is NOT asserted here; the shared postcondition
+        loop verifies it with template guards after this returns."""
+        action=step["action"]
+        artifacts=self.store.store_dir/"script_artifacts"/run_id/step["id"]
+        artifacts.mkdir(parents=True,exist_ok=True)
+        ctx={"device":device,"store_dir":str(self.store.store_dir),
+             "pre_frame_id":pre_frame_id,"step_id":step["id"],"run_id":run_id,
+             "artifacts_dir":str(artifacts),
+             "deadline":time.time()+action["timeout_seconds"]}
+        outcome=self.script_runner(self.store.store_dir,action["script_sha256"],ctx,
+                                   action["timeout_seconds"])
+        receipt={"action":"script","status":"executed","verified":False,"device_id":device,
+                 "executed_at":time.time(),
+                 "source":{"mode":"script","script_sha256":action["script_sha256"],
+                           "name":action["name"]},
+                 "result":outcome.get("detail",{}),"exit_code":outcome.get("exit_code"),
+                 "duration_ms":outcome.get("duration_ms")}
+        if outcome["status"]=="needs_agent":
+            raise RuntimeFault("SCRIPT_NEEDS_AGENT","Script requested agent intervention",
+                               {"step_id":step["id"],"detail":outcome.get("detail",{})})
+        if outcome["status"]!="completed":
+            raise RuntimeFault("SCRIPT_FAILED","Script did not complete",
+                               {"step_id":step["id"],"detail":outcome.get("detail",{}),
+                                "stderr_tail":outcome.get("stderr_tail","")})
+        return receipt
+
     def _interpret(self,resolved,context,request_owner,owner,run,persist,observe,*,guard=nullcontext):
         """One deterministic interpreter; admission and journal policy stay with callers."""
         context.verify(resolved)
@@ -299,49 +333,56 @@ class WorkflowRuntime:
             check(classification["state"]==step["from"] and not classification["ambiguous"],
                   "PRECONDITION_FAILED","Expected state is not uniquely recognized",classification)
             run["last_confirmed_state"]=step["from"]
-            m=self._target(img,step,templates)
-            ref=self.refs.save(_map_match_to_ref(f,"workflow_"+step["id"],m))
-            rec["target"]={"ref_id":ref.ref_id,"frame_id":f.frame_id,"score":m.score,
-                           "device_bbox":list(ref.device_bbox),"template_sha256":step["action"]["template"]["sha256"]}
-            if portable:
-                stamp=self.epochs.ref_epoch(ref.ref_id)
-                check(stamp is not None and stamp.device==device and stamp.session_id is None,
-                      "REF_UNVERSIONED","Runtime reference lacks target epoch")
-                rec["target"]["epoch"]=stamp.epoch
-            with guard():
-                self._profile(device,profile,portable=portable)
-            age=step["action"]["max_ref_age_seconds"]
-            check(0<=time.time()-f.timestamp<=age,"FRAME_STALE","Live pre-frame expired before action")
-            persist(run)
-            self.epochs.record(request_owner,run_id,run if portable else initial)
-            def pending(receipt,epoch):
+            if step["action"]["kind"]=="script":
+                with guard():
+                    self._profile(device,profile,portable=portable)
+                persist(run)
+                self.epochs.record(request_owner,run_id,run if portable else initial)
+                receipt=self._execute_script(step,device,run_id,f.frame_id)
+            else:
+                m=self._target(img,step,templates)
+                ref=self.refs.save(_map_match_to_ref(f,"workflow_"+step["id"],m))
+                rec["target"]={"ref_id":ref.ref_id,"frame_id":f.frame_id,"score":m.score,
+                               "device_bbox":list(ref.device_bbox),"template_sha256":step["action"]["template"]["sha256"]}
                 if portable:
-                    receipt["steps"][-1]["status"]="action_pending"
-                    receipt["steps"][-1]["action_epoch"]=epoch
-                return {**receipt,"step_id":step["id"]} if not portable else receipt
-            intent=ActionIntent(request_owner,run_id,step["id"],pending)
-            try:
-                if step["action"]["kind"]=="swipe_unique_template":
-                    receipt=self.actions.swipe(device,ref_id=ref.ref_id,delta=tuple(step["action"]["delta"]),
-                                               duration_ms=step["action"]["duration_ms"],
-                                               max_age_seconds=age,device_owner=owner,intent=intent)
-                elif step["action"]["kind"]=="click_unique_template":
-                    receipt=self.actions.click(device,ref_id=ref.ref_id,max_age_seconds=age,
-                                               device_owner=owner,intent=intent)
-                else:
-                    raise RuntimeFault("UNSUPPORTED_ACTION","Compiled action kind is not executable",
-                                       {"kind":step["action"].get("kind"),"step_id":step["id"]})
-            finally:
-                claim=self.epochs.inspect(run_id)
-                if portable and claim.get("action_outcome")=="unknown":
-                    rec["status"]="action_pending"
-                    rec["action_epoch"]=claim["steps"][-1]["action_epoch"]
-                    run["action_outcome"]="unknown"
-                    run["last_frame_id"]=None
-                    run["observation_phase"]="post_action_unknown"
-                    persist(run)
-                elif not portable and self._restore_pending(run,claim):
-                    persist(run)
+                    stamp=self.epochs.ref_epoch(ref.ref_id)
+                    check(stamp is not None and stamp.device==device and stamp.session_id is None,
+                          "REF_UNVERSIONED","Runtime reference lacks target epoch")
+                    rec["target"]["epoch"]=stamp.epoch
+                with guard():
+                    self._profile(device,profile,portable=portable)
+                age=step["action"]["max_ref_age_seconds"]
+                check(0<=time.time()-f.timestamp<=age,"FRAME_STALE","Live pre-frame expired before action")
+                persist(run)
+                self.epochs.record(request_owner,run_id,run if portable else initial)
+                def pending(receipt,epoch):
+                    if portable:
+                        receipt["steps"][-1]["status"]="action_pending"
+                        receipt["steps"][-1]["action_epoch"]=epoch
+                    return {**receipt,"step_id":step["id"]} if not portable else receipt
+                intent=ActionIntent(request_owner,run_id,step["id"],pending)
+                try:
+                    if step["action"]["kind"]=="swipe_unique_template":
+                        receipt=self.actions.swipe(device,ref_id=ref.ref_id,delta=tuple(step["action"]["delta"]),
+                                                   duration_ms=step["action"]["duration_ms"],
+                                                   max_age_seconds=age,device_owner=owner,intent=intent)
+                    elif step["action"]["kind"]=="click_unique_template":
+                        receipt=self.actions.click(device,ref_id=ref.ref_id,max_age_seconds=age,
+                                                   device_owner=owner,intent=intent)
+                    else:
+                        raise RuntimeFault("UNSUPPORTED_ACTION","Compiled action kind is not executable",
+                                           {"kind":step["action"].get("kind"),"step_id":step["id"]})
+                finally:
+                    claim=self.epochs.inspect(run_id)
+                    if portable and claim.get("action_outcome")=="unknown":
+                        rec["status"]="action_pending"
+                        rec["action_epoch"]=claim["steps"][-1]["action_epoch"]
+                        run["action_outcome"]="unknown"
+                        run["last_frame_id"]=None
+                        run["observation_phase"]="post_action_unknown"
+                        persist(run)
+                    elif not portable and self._restore_pending(run,claim):
+                        persist(run)
             rec["action_receipt"]=receipt
             if portable: run["action_receipt"]=receipt
             rec["status"]="verifying"

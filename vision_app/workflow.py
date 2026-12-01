@@ -197,6 +197,49 @@ class WorkflowBuilder:
         ref_hashes={}
         previous=None
         for idx,s in enumerate(plan["steps"],1):
+            if isinstance(s,dict) and "script" in s:
+                # Script step: no recorded action events. The script body is a
+                # content-addressed store asset; a PASS annotation on a session
+                # snapshot backs the step's intent, and the destination state
+                # guard verifies the outcome at runtime.
+                fields(s,("from","to","script","annotation_id"),"script step")
+                a,z=s["from"],s["to"]
+                require(a in states and z in states and a!=z,"Unknown or identical step states")
+                require(previous is None or previous["to"]==a,"Disconnected workflow steps")
+                spec=s["script"]
+                fields(spec,("name","sha256","timeout_seconds","post_timeout_seconds"),"script")
+                script_name=label(spec["name"],"script name")
+                sha=spec["sha256"]
+                require(isinstance(sha,str) and re.fullmatch(r"[a-f0-9]{64}",sha),"Invalid script digest")
+                from vision_app.scripts import ScriptError, load_script
+                try:
+                    load_script(self.store.store_dir,sha)
+                except ScriptError as exc:
+                    raise WorkflowError(str(exc))
+                script_timeout=number(spec["timeout_seconds"],10,3600,"script timeout")
+                post_timeout=number(spec["post_timeout_seconds"],1,300,"script postcondition timeout")
+                ann=anns.get(s["annotation_id"])
+                require(ann is not None and ann["event_id"]==states[z]["provenance"]["event_id"]
+                        and events[ann["event_id"]]["operation"]=="snapshot"
+                        and events[ann["event_id"]]["device_id"]==device
+                        and ann["annotation"].get("verification")=="PASS"
+                        and bool(ann["annotation"].get("state")) and bool(ann["annotation"].get("observation")),
+                        "Script step needs a PASS annotation on the destination state's snapshot")
+                require(not any(x["event_id"]==ann["event_id"] and x["timestamp"]>ann["timestamp"]
+                                and x["annotation"].get("verification") in ("FAIL","UNKNOWN") for x in anns.values()),
+                        "Later annotation disputes script step verification")
+                used_annotations.add(ann["annotation_id"])
+                used_evidence.add(ann["event_id"])
+                steps.append({"id":f"step_{idx}","from":a,"to":z,
+                              "action":{"kind":"script","name":script_name,"script_sha256":sha,
+                                        "timeout_seconds":script_timeout},
+                              "postcondition":{"kind":"state_guard","state_id":z,
+                                               "timeout_seconds":post_timeout},
+                              "on_failure":"stop_and_return_to_agent","max_attempts":1,
+                              "provenance":{"script":True,"annotation_id":ann["annotation_id"],
+                                            "script_name":script_name}})
+                previous={"to":z,"post_sequence":None}
+                continue
             fields(s,("from","to","pre_event_id","find_event_id","action_event_id","wait_event_id",
                       "post_event_id","annotation_id"),"step")
             a,z=s["from"],s["to"]
@@ -213,8 +256,8 @@ class WorkflowBuilder:
             chain=[pre,find,act,wait,post]
             seq=[e["sequence"] for e in chain]
             require(seq==sorted(set(seq)),"Step evidence out of order")
-            require(previous is None or (previous["to"]==a and previous["post_sequence"]<=seq[0]),
-                    "Disconnected or overlapping workflow steps")
+            require(previous is None or (previous["to"]==a and (previous["post_sequence"] is None
+                    or previous["post_sequence"]<=seq[0])),"Disconnected or overlapping workflow steps")
             require(act["event_id"] not in selected and act["event_id"] not in excluded,"Action reused or excluded")
             selected.add(act["event_id"])
             require(not any(seq[0]<=e["sequence"]<=seq[-1] and e["event_id"]!=act["event_id"]
@@ -356,15 +399,28 @@ class WorkflowBuilder:
             previous={"to":z,"post_sequence":seq[-1]}
 
         require(selected|set(excluded)==set(action_events),"Every action must be selected or explicitly excluded")
-        first=events[plan["steps"][0]["pre_event_id"]]["sequence"]
-        last=events[plan["steps"][-1]["post_event_id"]]["sequence"]
-        require(not any(first<=action_events[eid]["sequence"]<=last for eid in excluded),
-                "Excluded action inside selected path")
+        ev_plan_steps=[s for s in plan["steps"] if "pre_event_id" in s]
+        if ev_plan_steps:
+            first=events[ev_plan_steps[0]["pre_event_id"]]["sequence"]
+            last=events[ev_plan_steps[-1]["post_event_id"]]["sequence"]
+            require(not any(first<=action_events[eid]["sequence"]<=last for eid in excluded),
+                    "Excluded action inside selected path")
         require(set(states)=={s[k] for s in steps for k in ("from","to")},"Unused states")
         # Marker evidence must come from a real path observation, not an arbitrary unrelated screenshot.
-        path_frames={source_frame(events[s[k]]) for s in plan["steps"] for k in ("pre_event_id","post_event_id")}
+        path_frames={source_frame(events[s[k]]) for s in ev_plan_steps for k in ("pre_event_id","post_event_id")}
         path_labels={}
+        # Script steps contribute their endpoint states' defining snapshots as
+        # path observations (the PASS annotation on the destination snapshot
+        # backs the transition); guards are cross-checked on them below.
         for s in plan["steps"]:
+            if "script" in s:
+                for side in ("from","to"):
+                    fid=states[s[side]]["provenance"]["frame_id"]
+                    require(fid not in path_labels or path_labels[fid]==s[side],
+                            "Conflicting frame state labels")
+                    path_labels[fid]=s[side]
+                    path_frames.add(fid)
+        for s in ev_plan_steps:
             for k,side in (("pre_event_id","from"),("post_event_id","to")):
                 fid=source_frame(events[s[k]])
                 require(fid not in path_labels or path_labels[fid]==s[side],"Conflicting frame state labels")
@@ -407,6 +463,10 @@ class WorkflowBuilder:
                                    "Device geometry, app/theme/locale and UI state must be rechecked before future execution.",
                                    "Application identity and rotation (when unknown) require live runtime qualification.",
                                    "No replay of historical coordinates or references."]}
+        if any(step["action"]["kind"]=="script" for step in steps):
+            definition["limitations"].append(
+                "Script steps execute external code bound by SHA-256; only the destination "
+                "state is guard-verified, script internals are not replay-verified.")
         return definition,blobs
 
     def build(self, session_id, plan):
