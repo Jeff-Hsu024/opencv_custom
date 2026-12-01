@@ -92,6 +92,8 @@ def test_put_script_validates_and_is_idempotent(tmp_path):
         put_script(store, b"def broken(:\n")
     with pytest.raises(ScriptError):
         put_script(store, b"")
+    bom = put_script(store, b"\xef\xbb\xbf" + SCRIPT_SOURCE)
+    assert bom["sha256"] != one["sha256"]
 
 
 def test_script_put_mcp_tool(recorded_mixed):

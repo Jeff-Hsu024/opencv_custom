@@ -56,7 +56,9 @@ def put_script(store, data: bytes) -> dict:
              "Script must be 1..262144 bytes")
     data = bytes(data)
     try:
-        source = data.decode("utf-8")
+        # utf-8-sig: Windows-authored scripts often carry a BOM, which the
+        # Python tokenizer itself accepts; the digest still covers raw bytes.
+        source = data.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise ScriptError("Script must be UTF-8 text")
     try:
